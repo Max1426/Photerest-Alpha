@@ -57,6 +57,8 @@ internal fun PhotoSearchScreen(
     settings: () -> Unit = {},
 ) {
     val ui by search.state.collectAsState()
+    val connection by search.connection.collectAsState()
+    val recovering=connection.phase==com.photerest.ai.HubConnectionPhase.CONNECTING || connection.phase==com.photerest.ai.HubConnectionPhase.RECOVERING
     var scopeAlbum by rememberSaveable { mutableStateOf<String?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
     var showScores by rememberSaveable { mutableStateOf(true) }
@@ -79,7 +81,9 @@ internal fun PhotoSearchScreen(
     }
     val scopeKey = scopeAlbum ?: ALL_ALBUMS
     val scopeName = albums.firstOrNull { it.first.id == scopeAlbum }?.first?.name ?: "全部相册"
-    val analyzed = ui.analyzedScope == scopeKey && !ui.analyzing
+    val analyzed = scopePhotos.isNotEmpty() && scopePhotos.all {it.uri in ui.indexedUris} && !ui.analyzing && !ui.checking
+    val canSearch=scopePhotos.any {it.uri in ui.indexedUris}
+    LaunchedEffect(scopePhotos,scopeKey) {search.refreshIndex(scopePhotos,scopeKey)}
     val engineReady = ui.engine == LocalSearchEngineState.READY
 
     val searchActivity = LocalContext.current as androidx.activity.ComponentActivity
@@ -93,8 +97,8 @@ internal fun PhotoSearchScreen(
     }
     LaunchedEffect(Unit) { search.autoLoad() }
 
-    LaunchedEffect(query, analyzed, scopeKey) {
-        if (!analyzed) {
+    LaunchedEffect(query, canSearch, ui.indexedUris, scopeKey) {
+        if (!canSearch) {
             search.clearResults()
             return@LaunchedEffect
         }
@@ -106,10 +110,10 @@ internal fun PhotoSearchScreen(
         search.search(query, scopePhotos)
     }
 
-    val items = remember(ui.results, analyzed, query, scopePhotos) {
-        if (!analyzed) emptyList()
+    val items = remember(ui.results, canSearch, query, scopePhotos) {
+        if (!canSearch) emptyList()
         else if (query.isBlank()) {
-            scopePhotos.map { ResultItem(it, null) }
+            scopePhotos.filter {it.uri in ui.indexedUris}.map { ResultItem(it, null) }
         } else {
             val byUri = scopePhotos.associateBy { it.uri }
             ui.results.mapIndexedNotNull { index, match ->
@@ -185,29 +189,34 @@ internal fun PhotoSearchScreen(
                     )
                     SearchField(
                         query = query,
-                        enabled = analyzed,
+                        enabled = canSearch,
                         onQueryChange = {
                             query = it
-                            if (it.isNotBlank()) search.clearResults()
+                            if (it.isBlank()) search.clearResults()
                         },
                         suggestions = listOf("海边", "夜景", "猫", "朋友"),
                         onSuggestion = { query = it },
                     )
+                    Text((if(recovering)connection.message+" · " else "")+"可搜索 ${scopePhotos.count {it.uri in ui.indexedUris}} / ${scopePhotos.size} 张"+(if(ui.checking)" · 后台同步中" else ""),style=MaterialTheme.typography.bodySmall)
                     if (ui.searching) {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
                     }
                     ResultHeader(
-                        count = if (query.isBlank()) scopePhotos.size else items.size,
+                        count = items.size,
                         searched = query.isNotBlank(),
-                        analyzed = analyzed,
+                        analyzed = canSearch,
                     )
-                    ui.error?.let { error ->
+                    if(connection.phase==com.photerest.ai.HubConnectionPhase.FAILED)Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        TapTextButton(onClick=search::retry) {Text("重试连接")}
+                        TapTextButton(onClick=search::openCenter) {Text("打开模型中心")}
+                    }
+                    ui.error?.takeIf {!recovering}?.let { error ->
                         Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
 
-            if (!analyzed) {
+            if (!canSearch) {
                 item(span = StaggeredGridItemSpan.FullLine, key = "empty") {
                     SearchEmptyState(
                         engineReady = engineReady,

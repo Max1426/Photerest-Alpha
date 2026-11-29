@@ -195,8 +195,9 @@ internal fun FiLocalSettingsScreen(store: SettingsStore, search: LocalSearchView
                         ui.error?.let { Text(it,color = MaterialTheme.colorScheme.error,style = MaterialTheme.typography.bodySmall) }
                     }
                 }
+                Text("新版分析结果由中心统一保存。早期 Alpha 旧索引没有逐条模型指纹，无法确认兼容时只补分析对应照片；旧库在手动清理前保留。",style=MaterialTheme.typography.bodySmall)
                 OperationGroup("索引与组件管理") {
-                    OperationItem("清理 Alpha 索引", Modifier.testTag("fi-clear-index").tapClickable { clear = true }, summary = "只清理本应用向量，保留照片、收藏及共享模型")
+                    OperationItem("清理 Alpha 缓存及旧备份", Modifier.testTag("fi-clear-index").tapClickable { clear = true }, summary = "不删除中心共享向量；照片、收藏和模型保留")
                     OperationItem("卸载共享 AI 中心", Modifier.testTag("fi-uninstall-hub").tapClickable(enabled = installed) { uninstall = true },
                         summary = "会移除中心及其模型，影响其他使用中心的应用")
                 }
@@ -207,12 +208,12 @@ internal fun FiLocalSettingsScreen(store: SettingsStore, search: LocalSearchView
             text = { Text("仅移除已经迁移并验证过的 Alpha 私有旧副本；共享中心的模型和索引不会删除。") },
             confirmButton = { TapTextButton(onClick = { cleanupLegacy = false; search.cleanupLegacyModel() }) { Text("清理旧副本") } },
             dismissButton = { TapTextButton(onClick = { cleanupLegacy = false }) { Text("取消") } })
-        if (clear) AlertDialog(onDismissRequest = { clear = false }, title = { Text("清理 Alpha 索引？") },
-            text = { Text("将停止本应用的分析与搜索，并清理索引。照片、收藏、联网搜索历史和中心模型都会保留。") },
+        if (clear) AlertDialog(onDismissRequest = { clear = false }, title = { Text("清理 Alpha 缓存及旧备份？") },
+            text = { Text("将停止本应用的分析与搜索，清理身份缓存及旧索引备份；中心共享分析库、照片、收藏和历史保留。") },
             confirmButton = { TapTextButton(onClick = { clear = false; search.clearIndex() }) { Text("清理索引") } },
             dismissButton = { TapTextButton(onClick = { clear = false }) { Text("取消") } })
         if (uninstall) AlertDialog(onDismissRequest = { uninstall = false }, title = { Text("卸载共享 AI 中心？") },
-            text = { Text("中心和它保存的模型会被移除。Search Lab 及其他客户端也将无法使用本地 AI，直到重新安装并准备模型。Alpha 的照片、收藏与索引会保留。") },
+            text = { Text("中心、共享模型和共享分析库会被移除。两版与 Search Lab 将无法使用中心，直到重新安装并准备模型；照片、收藏与旧索引备份保留。") },
             confirmButton = { TapTextButton(onClick = {
                 uninstall = false
                 try { deleteResult.launch(Intent(Intent.ACTION_DELETE,Uri.parse("package:${ModelSpec.HUB}")).putExtra(Intent.EXTRA_RETURN_RESULT,true)) }

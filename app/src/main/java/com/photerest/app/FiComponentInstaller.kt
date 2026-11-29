@@ -81,6 +81,7 @@ internal class FiComponentInstaller(application: Application) : AndroidViewModel
         check((info.applicationInfo?.minSdkVersion ?: Int.MAX_VALUE) <= Build.VERSION.SDK_INT) { "当前系统不支持此组件" }
         val installed = runCatching { app.packageManager.getPackageInfo(ModelSpec.HUB,0) }.getOrNull()
         fun version(p: PackageInfo) = if (Build.VERSION.SDK_INT >= 28) p.longVersionCode else p.versionCode.toLong()
+        check(version(info) >= 5) { "组件版本过旧，需要 0.3.2 及以上" }
         check(installed == null || version(info) >= version(installed)) { "所选组件版本较旧，请选择更新版本" }
     }
     fun installIntent(): Intent {

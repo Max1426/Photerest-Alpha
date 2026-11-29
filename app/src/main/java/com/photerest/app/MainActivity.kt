@@ -1,4 +1,5 @@
 package com.photerest.app
+import com.photerest.app.guide.*
 
 import android.Manifest
 import android.content.Intent
@@ -128,6 +129,7 @@ fun PhoterestApp(model: PhotoModel, dailyOpen: DailyOpenRequest? = null) {
     val state by model.state.collectAsState()
     val appearance by model.settings.state.collectAsState()
     val context = LocalContext.current
+    ForegroundAiRuntime(appearance.fiEnabled)
     val scope = rememberCoroutineScope()
     var profilePage by rememberSaveable { mutableStateOf(false) }
     var searchPage by rememberSaveable { mutableStateOf(false) }
@@ -250,6 +252,7 @@ fun PhoterestApp(model: PhotoModel, dailyOpen: DailyOpenRequest? = null) {
     }
     val sourceCheck by rememberUpdatedState(::sourceAvailable)
     val modalOpen = showFiDisabled || showFiGuide || settingsRoute != null || showImport || actions != null || editProfile || favorite != null || info != null || onlinePhoto != null
+    LaunchedEffect(searchPage,foreground,detail,modalOpen) {localSearch.setSearchVisible(searchPage && foreground && detail==null && !modalOpen)}
     val modalVisible by rememberUpdatedState(modalOpen)
     val canPreview = foreground && !searchPage && !modalOpen && appearance.autoplayVideos && appearance.showVideos && detail == null && video.detail == null &&
         !state.switching && !state.refreshing && state.videoAccess != Access.NONE

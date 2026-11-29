@@ -1,5 +1,5 @@
-# Shared AI client
+# Shared AI client 0.2.3
 
-`photerest-ai-client-0.1.0.aar` 是轻量 AIDL 客户端，不含模型和推理原生库。
-对应源码在 `photerest-ai-client-0.1.0-sources.zip`。完整独立工程为桌面的 `Photerest-AI-Hub`，不需要该工程也能构建此 Alpha 工程。
-先使用独立工程 `:client:assembleRelease` 构建 AAR；替换这里的 AAR 后，再执行 Alpha `:app:assembleDebug`。中心和客户端需相同签名。
+当前 Gradle 引用 photerest-ai-client-0.2.3.aar，匹配源码在同名 sources.zip；旧 AAR 仅作历史副本。需要同签名 AI Hub 0.3.2/code5 或更新版本，不需要为本轮升级中心。
+
+新增 retainRuntime/releaseRuntime 应用前台租约，与搜索范围 owner 共用同一中心连接和保活；应用租约不扫描或核对图库。AAR 不含模型与原生推理库，模型和共享数据保持原有契约。详见根目录 QUICK-RESULTS-FOREGROUND-FIX-2026-11-28.md。

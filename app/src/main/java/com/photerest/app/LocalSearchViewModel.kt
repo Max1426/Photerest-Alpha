@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlin.coroutines.coroutineContext
 
@@ -37,266 +38,108 @@ internal data class LocalSearchUiState(
     val results: List<LocalSearchMatch> = emptyList(),
     val hasLegacyModel: Boolean = false,
     val sharedVerified: Boolean = false,
+    val indexedUris: Set<String> = emptySet(),
+    val checking: Boolean = false,
+    val sharedChecked: Int = 0,
+    val sharedTotal: Int = 0,
     val error: String? = null,
 )
 
 /**
- * Owns the Gallery-derived EmbeddingGemma engine and vector index for the lifetime of the activity,
- * so switching between Home/Search/Profile does not reload the 484MB model.
+ * Coordinates this app's search UI. The AI Hub owns the engine and shared vectors;
+ * this app keeps only its permissions, scopes and a small content-digest cache.
  */
-internal class LocalSearchViewModel(application: Application) : AndroidViewModel(application) {
-    private val app = application
-    private val index = LocalSearchIndex(application)
-    private val io = Dispatchers.IO.limitedParallelism(1)
-    private var embedder: LocalSearchEmbedder? = null
-    private var loadJob: Job? = null
-    private var analysisJob: Job? = null
-    private var searchJob: Job? = null
-
-    private val supported = LocalSearchModel.supported()
-    private val _state = MutableStateFlow(
-        LocalSearchUiState(
-            supported = supported,
-            hasLegacyModel = LocalSearchModel.downloaded(application),
-            sharedVerified = application.getSharedPreferences("shared_ai", 0).getString("proof", "") == ModelSpec.SHA,
-            engine = when {
-                !supported -> LocalSearchEngineState.UNSUPPORTED
-                else -> LocalSearchEngineState.DOWNLOADED
-            },
-        )
-    )
-    val state: StateFlow<LocalSearchUiState> = _state.asStateFlow()
-
-    /** Called when the search tab is first shown; loads an already-downloaded model automatically. */
-    fun autoLoad() {
-        if (!app.getSharedPreferences("appearance", 0).getBoolean("fi_enabled", false)) return
-        if (!supported) return
-        if (_state.value.engine == LocalSearchEngineState.DOWNLOADED) loadModel()
-    }
-
-    fun downloadAndLoad() = openCenter()
-
-    fun openCenter() {
-        runCatching { ModelSpec.openCenter(app) }.onFailure { failure ->
-            _state.update { it.copy(error = failure.message ?: "请先安装模型中心") }
-        }
-    }
-    fun migrateModel() {
-        runCatching {
-            check(LocalSearchModel.downloaded(app)) { "Alpha 没有完整模型可迁移" }
-            ModelSpec.importFromAlpha(app, Uri.parse("content://${app.packageName}.models/model"))
-        }.onFailure { failure -> _state.update { it.copy(error = failure.message ?: "无法迁移模型") } }
-    }
-    private fun recordProof(engine: LocalSearchEmbedder) {
-        check(engine.metadata.getString("sha256") == ModelSpec.SHA) { "中心模型不匹配" }
-        app.getSharedPreferences("shared_ai", 0).edit().putString("proof", ModelSpec.SHA).apply()
-        _state.update { it.copy(sharedVerified = true, accelerator = engine.accelerator) }
-    }
-    fun cleanupLegacyModel() {
-        if (analysisJob?.isActive == true || searchJob?.isActive == true || loadJob?.isActive == true) return
-        viewModelScope.launch(io) {
-            try {
-                check(_state.value.sharedVerified) { "请先在 Alpha 成功执行一次共享搜索" }
-                val status = checkNotNull(embedder) { "请先连接中心" }.status()
-                check(status.getBoolean("modelReady") && status.getString("sha256") == ModelSpec.SHA) { "中心模型尚未就绪，旧副本保留" }
-                val old = LocalSearchModel.file(app)
-                check(!old.exists() || old.delete()) { "无法清理旧模型" }
-                _state.update { it.copy(hasLegacyModel = false, error = null) }
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { _state.update { it.copy(error = e.message ?: "未清理旧副本") } }
-        }
-    }
-    fun pause() {
-        loadJob?.cancel(); analysisJob?.cancel(); searchJob?.cancel()
-        embedder?.disconnect()
-        _state.update { it.copy(analyzing = false, searching = false,
-            engine = if (supported) LocalSearchEngineState.DOWNLOADED else LocalSearchEngineState.UNSUPPORTED) }
-    }
-
-    fun loadModel() {
-        if (!app.getSharedPreferences("appearance", 0).getBoolean("fi_enabled", false)) {
-            _state.update { it.copy(error = "φ 智能尚未开启") }; return
-        }
-        if (!supported || loadJob?.isActive == true ||
-            _state.value.engine in setOf(LocalSearchEngineState.LOADING, LocalSearchEngineState.READY)
-        ) return
-        loadJob = viewModelScope.launch(io) {
-            try {
-                loadNow()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                _state.update {
-                    it.copy(
-                        engine = LocalSearchEngineState.FAILED,
-                        error = "模型加载失败：${failure.message ?: failure.javaClass.simpleName}",
-                    )
-                }
-            }
-        }
-    }
-
-    fun retry() {
-        loadModel()
-    }
-
-    private suspend fun loadNow() {
-        _state.update { it.copy(engine = LocalSearchEngineState.LOADING, error = null) }
-        val engine = LocalSearchEmbedder(app)
-        try { engine.initialize() } catch (failure: Throwable) { engine.close(); throw failure }
-        embedder?.close()
-        embedder = engine
-        _state.update {
-            it.copy(
-                engine = LocalSearchEngineState.READY,
-                accelerator = engine.accelerator,
-                error = null,
-            )
-        }
-    }
-
-    fun analyze(photos: List<Photo>, scope: String?) {
-        if (!app.getSharedPreferences("appearance", 0).getBoolean("fi_enabled", false)) {
-            _state.update { it.copy(error = "φ 智能尚未开启") }; return
-        }
-        val engine = embedder
-        if (engine == null) {
-            _state.update { it.copy(error = "请先加载本地模型") }
-            return
-        }
-        if (photos.isEmpty()) {
-            _state.update { it.copy(error = "这个范围内没有可分析的照片") }
-            return
-        }
-        analysisJob?.cancel()
-        analysisJob = viewModelScope.launch(io) {
-            _state.update {
-                it.copy(
-                    analyzing = true,
-                    analysisScope = scope,
-                    analysisDone = 0,
-                    analysisTotal = photos.size,
-                    analyzedScope = null,
-                    analyzedCount = 0,
-                    results = emptyList(),
-                    error = null,
-                )
-            }
-            try {
-                for ((position, photo) in photos.withIndex()) {
-                    coroutineContext.ensureActive()
-                    if (index.read(photo) == null) {
-                        index.write(photo, engine.embedImage(LocalSearchEmbedder.loadTga(app, photo)))
-                        recordProof(engine)
-                    }
-                    _state.update { it.copy(analysisDone = position + 1) }
-                }
-                _state.update {
-                    it.copy(
-                        analyzing = false,
-                        analyzedScope = scope,
-                        analyzedCount = photos.size,
-                        analysisDone = photos.size,
-                    )
-                }
-            } catch (cancelled: CancellationException) {
-                _state.update { it.copy(analyzing = false) }
-                throw cancelled
-            } catch (failure: Throwable) {
-                _state.update {
-                    it.copy(
-                        analyzing = false,
-                        error = "相册分析失败：${failure.message ?: failure.javaClass.simpleName}",
-                    )
-                }
-            }
-        }
-    }
-
-    fun cancelAnalysis() {
-        analysisJob?.cancel()
-        analysisJob = null
-        _state.update { it.copy(analyzing = false) }
-    }
-
-    fun search(query: String, photos: List<Photo>) {
-        if (!app.getSharedPreferences("appearance", 0).getBoolean("fi_enabled", false)) {
-            _state.update { it.copy(error = "φ 智能尚未开启") }; return
-        }
-        searchJob?.cancel()
-        val text = query.trim()
-        if (text.isEmpty()) {
-            _state.update { it.copy(results = emptyList(), searching = false) }
-            return
-        }
-        val engine = embedder
-        if (engine == null) {
-            _state.update { it.copy(error = "请先加载本地模型") }
-            return
-        }
-        searchJob = viewModelScope.launch(io) {
-            _state.update { it.copy(searching = true, error = null) }
-            try {
-                val queryVector = engine.embedText(text)
-                recordProof(engine)
-                val entries = photos.mapNotNull { photo ->
-                    index.read(photo)?.let { vector -> photo to vector }
-                }
-                val matches = rankPhotos(queryVector, entries).take(60)
-                coroutineContext.ensureActive()
-                _state.update {
-                    it.copy(
-                        searching = false,
-                        results = matches.map { match -> LocalSearchMatch(match.photo.uri, match.similarity) },
-                    )
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                _state.update {
-                    it.copy(
-                        searching = false,
-                        error = "搜索失败：${failure.message ?: failure.javaClass.simpleName}",
-                    )
-                }
-            }
-        }
-    }
-
-    fun clearResults() {
-        _state.update { it.copy(results = emptyList(), searching = false) }
-    }
-
-    fun clearIndex() {
-        analysisJob?.cancel()
-        searchJob?.cancel()
-        viewModelScope.launch(io) {
-            index.clear()
-            _state.update {
-                it.copy(
-                    analyzedScope = null,
-                    analyzedCount = 0,
-                    analysisDone = 0,
-                    analysisTotal = 0,
-                    analyzing = false,
-                    searching = false,
-                    results = emptyList(),
-                )
-            }
-        }
-    }
-
-    fun clearError() {
-        _state.update { it.copy(error = null) }
-    }
-
-    override fun onCleared() {
-        loadJob?.cancel()
-        analysisJob?.cancel()
-        searchJob?.cancel()
-        embedder?.close()
-        embedder = null
-        index.close()
-        super.onCleared()
-    }
+internal class LocalSearchViewModel(application: Application): AndroidViewModel(application) {
+ private val app=application;private val index=LocalSearchIndex(app)
+ private val repo=SharedPhotoRepository(app,legacy=index::readForMigration,decode={LocalSearchEmbedder.loadTga(app,it)})
+ val connection=repo.connection
+ @Volatile private var lastConnectionFailure=false
+ private val io=Dispatchers.IO.limitedParallelism(1)
+ private val supported=LocalSearchModel.supported()
+ private val _state=MutableStateFlow(LocalSearchUiState(supported=supported,hasLegacyModel=LocalSearchModel.downloaded(app),
+  sharedVerified=app.getSharedPreferences("shared_ai",0).getString("proof","")==ModelSpec.SHA,
+  engine=if(supported)LocalSearchEngineState.DOWNLOADED else LocalSearchEngineState.UNSUPPORTED))
+ val state: StateFlow<LocalSearchUiState> = _state.asStateFlow()
+ private var watchJob: Job?=null
+ private var loadJob: Job?=null;private var refreshJob: Job?=null;private var analysisJob: Job?=null;private var searchJob: Job?=null
+ @Volatile private var analysisGeneration=0
+ @Volatile private var refreshGeneration=0
+ private var lastPhotos=emptyList<Photo>();private var lastScope: String?=null;private var token=0
+ private fun enabled()=app.getSharedPreferences("appearance",0).getBoolean("fi_enabled",false)
+ fun setSearchVisible(visible: Boolean) {if(visible && enabled())repo.keepWarm() else repo.disconnect()}
+ private fun observe() {
+  repo.keepWarm()
+  if(watchJob?.isActive==true)return
+  watchJob=viewModelScope.launch {
+   launch {repo.connection.collect {status ->if(status.phase==com.photerest.ai.HubConnectionPhase.READY && lastConnectionFailure) {lastConnectionFailure=false;loadModel()}}}
+   repo.changes.collect {
+   if(lastPhotos.isNotEmpty() && analysisJob?.isActive!=true)refreshIndex(lastPhotos,lastScope)
+  }}
+ }
+ fun autoLoad() {if(!enabled())return;observe();if(_state.value.engine!=LocalSearchEngineState.READY)loadModel() else if(lastPhotos.isNotEmpty())refreshIndex(lastPhotos,lastScope)}
+ fun downloadAndLoad()=openCenter()
+ fun openCenter() {runCatching {ModelSpec.openCenter(app)}.onFailure {e ->_state.update {it.copy(error=e.message)}}}
+ fun migrateModel() {runCatching {check(LocalSearchModel.downloaded(app));ModelSpec.importFromAlpha(app,Uri.parse("content://${app.packageName}.models/model"))}.onFailure {e ->_state.update {it.copy(error=e.message)}}}
+ fun cleanupLegacyModel() {viewModelScope.launch(io) {
+  try {val status=repo.status();check(_state.value.sharedVerified && status.getBoolean("modelReady") && status.getString("sha256")==ModelSpec.SHA);val old=LocalSearchModel.file(app);check(!old.exists() || old.delete());_state.update {it.copy(hasLegacyModel=false)}}
+  catch(e: CancellationException) {throw e} catch(e: Exception) {_state.update {it.copy(error=e.message)}}
+ }}
+ fun loadModel() {
+  if(!enabled() || !supported || loadJob?.isActive==true)return
+  observe()
+  loadJob=viewModelScope.launch(io) {
+   _state.update {it.copy(engine=LocalSearchEngineState.LOADING,error=null)}
+   try {
+    val status=repo.status();check(status.getInt("sharedIndexVersion")>=2) {"请先更新 AI 中心到 0.3.2，以使用共享分析库"}
+    val result=repo.load();lastConnectionFailure=false;check(result.metadata.getString("sha256")==ModelSpec.SHA) {"中心模型不匹配"}
+    app.getSharedPreferences("shared_ai",0).edit().putString("proof",ModelSpec.SHA).apply()
+    _state.update {it.copy(engine=LocalSearchEngineState.READY,accelerator=result.metadata.getString("backend"),sharedVerified=true)}
+    if(lastPhotos.isNotEmpty())refreshIndex(lastPhotos,lastScope)
+   } catch(e: CancellationException) {throw e} catch(e: Exception) {lastConnectionFailure=e is com.photerest.ai.HubConnectionException;_state.update {it.copy(engine=LocalSearchEngineState.FAILED,error=e.message)}}
+  }
+ }
+ fun retry()=loadModel()
+ fun refreshIndex(photos: List<Photo>,scope: String?) {
+  lastPhotos=photos.toList();lastScope=scope
+  if(!enabled() || analysisJob?.isActive==true)return
+  refreshJob?.cancel();val generation=++refreshGeneration;refreshJob=viewModelScope.launch(io) {
+   _state.update {it.copy(indexedUris=repo.cached(photos),checking=true,sharedChecked=0,sharedTotal=photos.size)}
+   try {
+    val found=repo.refresh(photos,coverage={found ->if(generation==refreshGeneration)_state.update {it.copy(indexedUris=found)}}) {done,total,_ ->if(generation==refreshGeneration)_state.update {it.copy(sharedChecked=done,sharedTotal=total)}}
+    if(generation==refreshGeneration)_state.update {it.copy(indexedUris=found,checking=false,error=null,analyzedScope=if(found.size==photos.size)scope else null,analyzedCount=found.size)}
+   } catch(e: CancellationException) {throw e} catch(e: Exception) {if(generation==refreshGeneration)_state.update {it.copy(checking=false,error=e.message)}}
+   finally {if(generation==refreshGeneration)_state.update {it.copy(checking=false)}}
+  }
+ }
+ fun analyze(photos: List<Photo>,scope: String?) {
+  if(!enabled()) {_state.update {it.copy(error="φ 智能尚未开启")};return}
+  if(photos.isEmpty() || analysisJob?.isActive==true)return
+  refreshGeneration++;refreshJob?.cancel();lastPhotos=photos.toList();lastScope=scope
+  val analysis=++analysisGeneration;analysisJob=viewModelScope.launch(io) {
+   _state.update {it.copy(analyzing=true,checking=false,analysisScope=scope,analysisDone=0,analysisTotal=photos.size,error=null)}
+   try {
+    val found=repo.analyze(photos) {indexed,done,total ->if(analysis==analysisGeneration)_state.update {it.copy(indexedUris=indexed,analysisDone=done,analysisTotal=total)}}
+    _state.update {it.copy(indexedUris=found,analyzedScope=scope,analyzedCount=found.size)}
+   } catch(e: CancellationException) {throw e} catch(e: Exception) {_state.update {it.copy(error=e.message)}}
+   finally {if(analysis==analysisGeneration)_state.update {it.copy(analyzing=false)}}
+  }
+ }
+ fun cancelAnalysis() {analysisGeneration++;analysisJob?.cancel();analysisJob=null;_state.update {it.copy(analyzing=false)}}
+ fun search(query: String,photos: List<Photo>) {
+  token++;searchJob?.cancel();if(!enabled() || query.isBlank()) {clearResults();return}
+  val serial=token
+  searchJob=viewModelScope.launch(io) {
+   _state.update {it.copy(searching=true,error=null)}
+   try {
+    val matches=repo.search(query,photos) {found ->if(serial==token)_state.update {it.copy(indexedUris=found)}}
+    if(serial==token)_state.update {it.copy(results=matches.map {m ->LocalSearchMatch(m.uri,m.similarity)})}
+   } catch(e: CancellationException) {throw e} catch(e: Exception) {if(serial==token)_state.update {it.copy(error=e.message)}}
+   finally {if(serial==token)_state.update {it.copy(searching=false)}}
+  }
+ }
+ fun clearResults() {token++;searchJob?.cancel();searchJob=null;_state.update {it.copy(searching=false,results=emptyList())}}
+ fun clearIndex() {cancelAnalysis();clearResults();refreshGeneration++;refreshJob?.cancel();viewModelScope.launch(io) {index.clear();repo.clearLocal();_state.update {it.copy(indexedUris=emptySet(),analyzedScope=null)};refreshIndex(lastPhotos,lastScope)}}
+ fun clearError() {_state.update {it.copy(error=null)}}
+ fun pause() {watchJob?.cancel();watchJob=null;refreshGeneration++;loadJob?.cancel();refreshJob?.cancel();cancelAnalysis();clearResults();repo.disconnect();_state.update {it.copy(checking=false,engine=if(supported)LocalSearchEngineState.DOWNLOADED else LocalSearchEngineState.UNSUPPORTED)}}
+ override fun onCleared() {pause();repo.close();index.close();super.onCleared()}
 }

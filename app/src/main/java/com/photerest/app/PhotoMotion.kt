@@ -132,14 +132,10 @@ internal class PhotoMotion(private val scope: CoroutineScope) {
 
     fun seekBack(scene: PhotoDetail, fraction: Float, sourceAvailable: Boolean) {
         if (scene !== detail || closing || !animationsEnabled()) return
-        if (seeking && !sourceAvailable) {
-            flight = null
-            return
-        }
-        if (seeking && flight == null) return
+        if (seeking && !sourceAvailable) flight = null
         if (!seeking) {
+            // Missing/detached targets still support a reversible fade with the same gesture.
             val current = if (sourceAvailable) flight ?: flight(scene, scene.bitmap ?: scene.thumbnail) else null
-            if (current == null) return
             animation?.cancel()
             flight = current
             seekStart = progress

@@ -12,8 +12,8 @@ android {
         applicationId = "com.photerest.app.material"
         minSdk = 26
         targetSdk = 35
-        versionCode = 29
-        versionName = "1.10.1"
+        versionCode = 35
+        versionName = "1.11.5"
         buildConfigField("String", "IMAGE_SEARCH_ORIGIN", "\"$imageSearchOrigin\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         testInstrumentationRunnerArguments["notAnnotation"] = "com.photerest.app.PermissionScenario"
@@ -49,7 +49,7 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.7.1")
     implementation("androidx.work:work-runtime-ktx:2.10.5")
     // Local semantic search (Google AI Edge Gallery's EmbeddingGemma-2 GPU/CPU stack).
-    implementation(files("libs/photerest-ai-client-0.1.0.aar"))
+    implementation(files("libs/photerest-ai-client-0.2.3.aar"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     testImplementation("junit:junit:4.13.2")

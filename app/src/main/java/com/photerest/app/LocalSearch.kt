@@ -152,6 +152,14 @@ internal class LocalSearchIndex(context: Context) : SQLiteOpenHelper(context, "l
         )
     }
 
+    fun readForMigration(photo: Photo): com.photerest.ai.LegacyVector? {
+        val columns=readableDatabase.rawQuery("PRAGMA table_info(vectors)",null).use {rows ->buildSet {while(rows.moveToNext())add(rows.getString(1))}}
+        // Historical Alpha rows lack per-record model provenance: never relabel them using a global proof bit.
+        if("model_sha" !in columns || "input_contract" !in columns)return null
+        val valid=readableDatabase.rawQuery("SELECT model_sha,input_contract FROM vectors WHERE uri=?",arrayOf(photo.uri)).use {rows ->rows.moveToFirst() && rows.getString(0)==ModelSpec.SHA && rows.getString(1)==com.photerest.ai.SharedIndexContract.INPUT}
+        if(!valid)return null
+        return read(photo)?.let {com.photerest.ai.LegacyVector(it,ModelSpec.SHA,com.photerest.ai.SharedIndexContract.INPUT,"alpha:${ModelSpec.SHA}:v1")}
+    }
     fun clear() {
         writableDatabase.delete("vectors", null, null)
     }
